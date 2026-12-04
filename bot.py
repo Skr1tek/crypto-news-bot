@@ -1,3 +1,4 @@
+from filters import matches_topic, validate_filters
 """Telegram digest of recent Russian crypto-regulation headlines (RSS, no AI API)."""
 import calendar
 from contextlib import closing
@@ -84,7 +85,7 @@ def rank_items(items, limit=5):
     return ranked[:limit]
 
 
-def collect_news(config=None):
+def collect_news(config=None,diagnostics=None):
     config = load_config() if config is None else config
     cutoff = datetime.now(timezone.utc) - timedelta(hours=48)
     items = []
@@ -92,14 +93,19 @@ def collect_news(config=None):
     for category, settings in config['categories'].items():
         for query in settings['queries']:
             queries.setdefault(query, []).append(category)
+    ok=failed=0
     for query, categories in queries.items():
         url = ('https://news.google.com/rss/search?q=' + quote(query + ' when:2d')
                + '&hl=ru&gl=RU&ceid=RU:ru')
         try:
             response = requests.get(url, timeout=20, headers={'User-Agent': 'Mozilla/5.0 CryptoDigest/1.0'})
             response.raise_for_status()
-            entries = feedparser.parse(response.content).entries
+            parsed=feedparser.parse(response.content)
+            entries=parsed.entries
+            if parsed.get('bozo') and not entries:raise ValueError('Некорректный RSS')
+            ok+=1
         except (requests.RequestException, ValueError) as exc:
+            failed+=1
             print('Feed unavailable:', type(exc).__name__)
             continue
         for entry in entries:
@@ -112,14 +118,14 @@ def collect_news(config=None):
                 continue
             date = datetime.fromtimestamp(calendar.timegm(stamp), tz=timezone.utc)
             matched = [name for name in categories
-                       if any(word.casefold() in title.casefold()
-                              for word in config['categories'][name]['keywords'])]
+                       if matches_topic(config['categories'][name],title)]
             if date < cutoff or not matched:
                 continue
             items.append({'title': title, 'url': link, 'date': date,
                           'categories': matched,
                           'event': any(word in title.casefold() for word in EVENT_WORDS),
                           'source': entry.get('source', {}).get('title', 'Новостная публикация')})
+    if diagnostics:diagnostics({'ok':ok,'failed':failed,'at':datetime.now(timezone.utc).timestamp()})
     # Keep the full pool: category selection and history filtering precede the limit.
     return items
 
@@ -134,7 +140,6 @@ def format_digest(items):
         prefix = '📅 ' if item['event'] else ''
         lines.append(f'{index}. {prefix}<a href="{html.escape(item["url"], quote=True)}">{html.escape(item["title"][:350])}</a>')
         lines.append('')
-    lines.append('Подборка заголовков Google News RSS. Это не проверенный аналитический обзор. Даты форумов и участников уточняйте на сайтах организаторов.')
     return '\n'.join(lines)
 
 
@@ -162,6 +167,7 @@ def load_config():
     for name, settings in categories.items():
         if not isinstance(name, str) or not name or not isinstance(settings, dict):
             raise ValueError('Invalid category')
+        validate_filters(settings)
         for field in ('queries', 'keywords'):
             values = settings.get(field)
             if not isinstance(values, list) or not values or not all(isinstance(v, str) and v.strip() for v in values):
@@ -212,7 +218,7 @@ def send_message(token, chat_id, items):
         raise ValueError('Telegram delivery failed') from None
 
 
-def main(config=None, target_validator=None):
+def main(config=None, target_validator=None,diagnostics=None):
     token = os.environ.get('TELEGRAM_BOT_TOKEN', '').strip()
     if not token:
         raise SystemExit('Set TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID or TELEGRAM_TARGETS')
@@ -233,7 +239,7 @@ def main(config=None, target_validator=None):
         db.execute('CREATE TABLE IF NOT EXISTS article_links (original TEXT PRIMARY KEY, publisher TEXT NOT NULL)')
         db.commit()
         resolved = {}
-        items = collect_news() if target_validator is None else collect_news(config)
+        items = collect_news(config,diagnostics=diagnostics) if diagnostics else collect_news() if target_validator is None else collect_news(config)
         for target in config['targets']:
             chat_id = target['chat_id']
             if not target['categories']:

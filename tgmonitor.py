@@ -13,6 +13,8 @@ import sqlite3
 import time
 import uuid
 from urllib.parse import urlsplit
+from filters import matches_topic
+import operations
 
 MSK=timezone(timedelta(hours=3))
 
@@ -89,9 +91,7 @@ def post_routes(watch,text,config):
     """One set of topic keywords and subscriptions for both RSS and Telegram."""
     categories=config.get('categories',{})
     selected=list(categories) if watch.get('all_categories') else watch.get('categories',[])
-    folded=text.casefold()
-    matched=[key for key,topic in categories.items() if key in selected and
-        any(word.casefold() in folded for word in topic.get('keywords',[]))]
+    matched=[key for key,topic in categories.items() if key in selected and matches_topic(topic,text)]
     routes={}
     for target in config.get('targets',[]):
         subscribed=list(categories) if target.get('all_categories') else target.get('categories',[])
@@ -268,6 +268,7 @@ async def run(login=False):
         next_poll=0
         try:
             while True:
+                operations.record(path,'tg_alive',time.time())
                 if state.blocked():
                     await asyncio.sleep(5)
                     continue
@@ -292,6 +293,7 @@ async def run(login=False):
                     with state.db:state.db.execute('DELETE FROM tg_requests WHERE actor=?',(actor,))
                 if time.time()>=next_poll:
                     for name,watch in watches.items():
+                        operations.record(path,'tg_alive',time.time())
                         try:
                             await poll_channel(state,client,watch,api,lambda chat:delivery_target(api,chat,owner,path),config=store.config())
                         except errors.FloodWaitError as exc:

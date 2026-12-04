@@ -13,3 +13,7 @@ work-fedresurs.html
 
 *.session
 *.session-*
+
+*.sqlite3
+*.sqlite3-*
+backups/

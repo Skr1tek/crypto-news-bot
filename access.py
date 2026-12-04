@@ -22,7 +22,7 @@ def authorized(path,owner,user):
 
 
 class ScopedStore:
-    private={'session','ai_mode','ai_draft','ai_history','fed_resolve','fed_pending','fed_manual','fed_latest','fed_notice'}
+    private={'session','ai_mode','ai_draft','ai_history','fed_resolve','fed_pending','fed_manual','fed_latest','fed_notice','panel_message_id'}
     def __init__(self,store,user):
         self.base,self.user,self.path=store,user,store.path
     def key(self,key):
@@ -33,6 +33,8 @@ class ScopedStore:
         self.base.put(self.key(key),value)
         if key=='manual_request' and value:
             self.base.put('manual_actor',self.user)
+    def actor_scope(self,actor):
+        return self.base.actor_scope(actor)
     def config(self):
         return self.base.config()
 
@@ -75,12 +77,16 @@ class AccessManager:
 
     def list_admins(self):
         c=self.controllers[self.owner]
-        c.say('Владелец: '+str(self.owner)+'\nАдминистраторы имеют доступ ко всем настройкам. Только владелец выдаёт и отзывает доступ.',
-            [[('Выдать доступ','access_add')],[('Меню','menu')]])
-        for user,person in (self.store.get('access_admins') or {}).items():
-            c.say(person['name']+' ('+user+')',[[('Отозвать доступ','access_remove:'+user)]])
+        rows=[[('➕ Выдать доступ','access_add')]]
+        rows.extend([(person['name']+' · отозвать','access_remove:'+user)] for user,person in (self.store.get('access_admins') or {}).items())
+        c.say('Владелец: '+str(self.owner)+'\nАдминистраторы имеют доступ ко всем настройкам. Только владелец выдаёт и отзывает доступ.',rows+[[('🏠 Главное меню','menu')]])
 
     def handle(self,update):
+        callback=update.get('callback_query')
+        actor=(callback.get('from',{}) if callback else update.get('message',{}).get('from',{})).get('id')
+        with self.store.actor_scope(actor):return self._handle(update)
+
+    def _handle(self,update):
         callback=update.get('callback_query')
         message=callback.get('message',{}) if callback else update.get('message',{})
         actor=callback.get('from',{}) if callback else message.get('from',{})
@@ -88,12 +94,14 @@ class AccessManager:
         if message.get('chat',{}).get('type')!='private' or message.get('chat',{}).get('id')!=user or not authorized(self.store.path,self.owner,user):
             return
         controller=self.ensure(user)
+        if callback:controller.remember_panel(message)
         action=callback.get('data','') if callback else ''
         text=message.get('text','').strip()
         session=controller.store.get('session') or {}
-        access=(action.startswith('access_') or text=='/admins' or session.get('step')=='access_user' and text!='/cancel')
+        access=(action.startswith('access_') or not callback and text=='/admins' or session.get('step')=='access_user' and text!='/cancel')
         if not access:
             return controller.handle(update)
+        if not callback:controller.store.put('panel_message_id',None)
         if callback:
             controller.api('answerCallbackQuery',callback_query_id=callback['id'])
         if user!=self.owner:

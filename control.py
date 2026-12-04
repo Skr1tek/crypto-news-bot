@@ -1,6 +1,9 @@
 """Single-owner Telegram control plane and durable local configuration."""
 import copy
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import operations
+from filters import matches_topic
 import json
 import os
 from pathlib import Path
@@ -23,6 +26,9 @@ class Store:
         self.db = sqlite3.connect(path)
         self.db.execute('PRAGMA busy_timeout=5000')
         self.db.execute('CREATE TABLE IF NOT EXISTS control (key TEXT PRIMARY KEY, value TEXT NOT NULL)')
+        self.db.execute('CREATE TABLE IF NOT EXISTS settings_audit (id INTEGER PRIMARY KEY, group_id TEXT, at REAL, actor INTEGER, key TEXT, before_json TEXT, after_json TEXT, undo_of TEXT)')
+        self._actor=0
+        self._group=None
         if self.get('config') is None:
             self.put('config', initial)
 
@@ -30,8 +36,21 @@ class Store:
         row = self.db.execute('SELECT value FROM control WHERE key=?', (key,)).fetchone()
         return json.loads(row[0]) if row else None
 
+    @contextmanager
+    def actor_scope(self,actor):
+        previous=(self._actor,self._group)
+        self._actor=actor
+        self._group=self._group or uuid.uuid4().hex
+        try:yield
+        finally:self._actor,self._group=previous
+
     def put(self, key, value):
+        old=self.get(key)
+        if old==value:return
         with self.db:
+            if key in operations.SETTINGS and self._group:
+                self.db.execute('INSERT INTO settings_audit (group_id,at,actor,key,before_json,after_json) VALUES(?,?,?,?,?,?)',
+                    (self._group,time.time(),self._actor,key,json.dumps(old),json.dumps(value)))
             self.db.execute('INSERT OR REPLACE INTO control VALUES (?, ?)', (key, json.dumps(value)))
 
     def config(self):
@@ -44,6 +63,9 @@ class Store:
 
 class TelegramError(ValueError):
     """Safe diagnostic: never includes request URLs, server text or credentials."""
+    def __init__(self,message,code=None,not_modified=False):
+        super().__init__(message)
+        self.code,self.not_modified=code,not_modified
 
 
 class Telegram:
@@ -81,7 +103,8 @@ class Telegram:
                 409: 'Конфликт: остановите другой процесс бота и проверьте webhook.',
                 429: 'Слишком много запросов. Подождите перед повторным запуском.',
             }
-            raise TelegramError('Telegram ' + str(code) + ': ' + reasons.get(code, 'Сервис недоступен или запрос отклонён. Повторите позже.'))
+            raise TelegramError('Telegram ' + str(code) + ': ' + reasons.get(code, 'Сервис недоступен или запрос отклонён. Повторите позже.'),code=code,
+                not_modified=code==400 and isinstance(payload,dict) and 'message is not modified' in str(payload.get('description','')).lower())
         if not isinstance(payload, dict) or payload.get('ok') is not True or 'result' not in payload:
             raise TelegramError('Telegram response: неожиданный формат ответа. Проверьте доступ к API и сетевые фильтры.')
         return payload['result']
@@ -143,7 +166,9 @@ def field_prompt(field):
     if field == 'queries':
         return ('Введите поисковые запросы через запятую. Каждый запрос — отдельный поиск в Google News. '
                 'Пример: банкротство банков, отзыв лицензии банка. /cancel — отмена.')
-    return ('Введите ключевые слова через запятую. Они фильтруют найденные заголовки: достаточно совпадения одного слова или части слова. '
+    if field=='excluded_keywords':
+        return 'Введите слова/фразы-исключения через запятую. Любое совпадение исключает публикацию. «нет» — очистить список. /cancel — отмена.'
+    return ('Введите ключевые слова через запятую. Они фильтруют заголовки RSS и текст постов Telegram. Режим «любое/все» выбирается в карточке рубрики. '
             'Пример: банкрот, лиценз, АСВ. /cancel — отмена.')
 
 
@@ -174,12 +199,14 @@ class DeliveryRunner:
             try:
                 count = self.future.result()
             except (SystemExit, Exception):
+                self.store.put('rss_status',{'state':'error','at':time.time()})
                 print('Delivery incomplete; confirmed messages remain in history')
                 if kind == 'manual':
                     self.notify('Срез выполнен не полностью. Проверьте права получателей и повторите: уже отправленные новости не повторятся.')
                 else:
                     self.retry_at = time.monotonic() + 300
             else:
+                self.store.put('rss_status',{'state':'ok','at':time.time(),'count':count})
                 if kind == 'scheduled':
                     self.store.put('last_slot', identity)
                 else:
@@ -205,8 +232,9 @@ class DeliveryRunner:
             self.job = ('scheduled', slot)
         else:
             return
+        self.store.put('rss_status',{'state':'running','at':time.time()})
         self.future = self.worker.submit(bot.main, config=self.store.config(),
-            target_validator=self.validator)
+            target_validator=self.validator,diagnostics=lambda report:operations.record(self.store.path,'rss_feeds',report))
 
 
 def buttons(rows):
@@ -220,9 +248,24 @@ class Controller:
         self.ai_future = None
         self.ai_cancelled = False
 
-    def say(self, text, rows=None, markup=None):
-        self.api('sendMessage', chat_id=self.admin, text=text,
-                 reply_markup=markup or buttons(rows or [[('Меню', 'menu')]]))
+    def remember_panel(self,message):
+        mid=message.get('message_id')
+        if type(mid) is int and mid>0:self.store.put('panel_message_id',mid)
+
+    def say(self,text,rows=None,markup=None,new=False):
+        keyboard=markup or buttons(rows or [[('🏠 Главное меню','menu')]])
+        mid=self.store.get('panel_message_id')
+        if not new and type(mid) is int and 'inline_keyboard' in keyboard:
+            try:
+                return self.api('editMessageText',chat_id=self.admin,message_id=mid,text=text,reply_markup=keyboard)
+            except TelegramError as exc:
+                if exc.not_modified:return
+                if exc.code not in (400,404):raise
+        result=self.api('sendMessage',chat_id=self.admin,text=text,reply_markup=keyboard)
+        if not new:
+            if 'inline_keyboard' not in keyboard:self.store.put('panel_message_id',None)
+            elif isinstance(result,dict):self.remember_panel(result)
+        return result
 
     def menu(self):
         config=self.store.config()
@@ -231,8 +274,72 @@ class Controller:
                  [[('📚 Рубрики', 'topics'), ('👥 Получатели', 'targets')],
                  [('📣 Источники Telegram','tg_menu'), ('🏢 ЕФРСБ','fed_menu')],
                  [('🕗 Расписание', 'schedule'), ('📰 Отправить новости сейчас', 'now')],
-                 [('🔢 Лимит новостей', 'limit'), ('🤖 ИИ-помощник', 'ai')]] +
+                 [('🔢 Лимит новостей', 'limit'), ('🤖 ИИ-помощник', 'ai')], [('📊 Состояние','status'),('🕘 История и копии','history')]] +
                  ([[('🔐 Доступ к боту', 'access_menu')]] if getattr(self,'owner',self.admin)==self.admin else []))
+
+    def operations_ui(self,action):
+        owner=getattr(self,'owner',self.admin)
+        base=operations.root(self.store)
+        if action.startswith('backup'):
+            if self.admin!=owner:return self.say('Резервными копиями управляет только владелец.')
+            if action=='backup_make':
+                try:
+                    last=base.get('backup_status') or {}
+                    if time.time()-last.get('at',0)>=60 or not last.get('file'):
+                        operations.backup(base)
+                except Exception:
+                    return self.say('Копия не создана. Проверьте свободное место и права каталога базы. Настройки не изменены.')
+            last=base.get('backup_status') or {}
+            return self.say('💾 Резервные копии базы\nПоследняя: '+operations.stamp(last.get('at'))+
+                '\nФайл: '+last.get('file','ещё не создан')+
+                '\n\nАвтоматически — раз в сутки. Хранятся 7 последних копий на сервере рядом с базой в папке backups. '+
+                'Копируется база настроек, истории и отправок; токены и сессия Telegram находятся отдельно.',
+                [[('Создать копию сейчас','backup_make')],[('← История','history')],[('🏠 Главное меню','menu')]])
+        if action=='history' or action.startswith('history_page:'):
+            page=max(0,int(action.split(':')[1])) if ':' in action else 0
+            items=operations.history(base,page*8)
+            rows=[]
+            admins=base.get('access_admins') or {}
+            for item in items:
+                if self.admin!=owner and 'access_admins' in item['keys']:continue
+                who='Владелец' if item['actor']==owner else admins.get(str(item['actor']),{}).get('name',str(item['actor']))
+                label=operations.stamp(item['at'])+' · '+who+' · '+('Отмена' if item['undo_of'] else operations.SETTINGS[item['keys'][0]])
+                rows.append([(label,'audit_open:'+item['group'])])
+            nav=[]
+            if page:nav.append(('← Новее','history_page:'+str(page-1)))
+            if len(items)==8:nav.append(('Старее →','history_page:'+str(page+1)))
+            if nav:rows.append(nav)
+            if self.admin==owner:rows.append([('💾 Резервные копии','backup')])
+            return self.say('🕘 История изменений\nКто и когда менял настройки. Нажмите действие для просмотра и отмены. '+
+                'История ведётся с установки этого обновления.'+('\nПока нет доступных записей.' if not rows else ''),rows+[[('🏠 Главное меню','menu')]])
+        if action.startswith(('audit_open:','audit_prepare:')):
+            group=action.split(':',1)[1]
+            rows=base.db.execute('SELECT key,before_json,after_json,actor,at,undo_of FROM settings_audit WHERE group_id=? ORDER BY id',(group,)).fetchall()
+            if not rows:raise ValueError()
+            if self.admin!=owner and any(r[0]=='access_admins' for r in rows):return self.say('Эта запись доступна только владельцу.')
+            if action.startswith('audit_prepare:'):
+                nonce=uuid.uuid4().hex[:12]
+                self.store.put('session',{'step':'audit_undo','group':group,'nonce':nonce,'created':time.time()})
+                return self.say('Отменить это действие целиком? Бот проверит, что новые изменения не будут перезаписаны. История отправок не откатывается.',
+                    [[('Да, отменить действие','audit_apply:'+nonce),('Назад','audit_open:'+group)]])
+            labels=list(dict.fromkeys(operations.SETTINGS[r[0]] for r in rows))
+            summaries={}
+            for key,before,after,_,_,_ in rows:
+                if key not in summaries:summaries[key]=[before,after]
+                else:summaries[key][1]=after
+            details='\n'.join(operations.SETTINGS[key]+': '+operations.describe(key,*values) for key,values in summaries.items())
+            keyboard=[] if any(r[5] for r in rows) else [[('↩️ Отменить действие','audit_prepare:'+group)]]
+            return self.say('Изменение от '+operations.stamp(rows[0][4])+'\nАдминистратор: '+str(rows[0][3])+
+                '\nРазделы: '+', '.join(labels)+'\n'+details+'\nОтмена затронет все настройки этого действия. Новые изменения защищены от перезаписи.',
+                keyboard+[[('← История','history')]])
+        if action.startswith('audit_apply:'):
+            pending=self.store.get('session') or {}
+            if pending.get('step')!='audit_undo' or pending.get('nonce')!=action.split(':')[1] or time.time()-pending.get('created',0)>600:
+                return self.say('Подтверждение отмены устарело.')
+            try:operations.undo(base,pending['group'],self.admin,owner)
+            except ValueError as exc:return self.say(str(exc),[[('← История','history')]])
+            self.store.put('session',None)
+            return self.say('Действие отменено. История отправок и лимиты сохранены.',[[('← История','history')],[('🏠 Главное меню','menu')]])
 
     def show_targets(self,page=0):
         targets=self.store.config()['targets']
@@ -323,15 +430,15 @@ class Controller:
         try:
             result = assistant_api.validate_proposal(future.result(), self.ai_context)
         except assistant_api.AssistantError as exc:
-            return self.say(str(exc))
+            return self.say(str(exc),new=True)
         except (ValueError, Exception):
-            return self.say('ИИ не смог ответить. Проверьте ключ, баланс и поддержку JSON Schema выбранной моделью OpenRouter. Настройки не изменены.')
+            return self.say('ИИ не смог ответить. Проверьте ключ, баланс и поддержку JSON Schema выбранной моделью OpenRouter. Настройки не изменены.',new=True)
         history = (self.store.get('ai_history') or []) + [
             {'role': 'user', 'content': self.ai_text},
             {'role': 'assistant', 'content': assistant_api.redact(result['reply'])}]
         self.store.put('ai_history', history[-6:])
         for part in assistant_api.reply_parts(result['reply']):
-            self.say(assistant_api.redact(part))
+            self.say(assistant_api.redact(part),new=True)
         if result['action'] != 'advice':
             nonce = uuid.uuid4().hex[:12]
             original = self.ai_context['categories'].get(result['topic_id'])
@@ -340,9 +447,9 @@ class Controller:
                 ' рубрику «' + result['title'] + '»\nЗапросы: ' + ', '.join(result['queries']) +
                 '\nКлючевые слова: ' + ', '.join(result['keywords']))
             for start in range(0, len(preview), 1800):
-                self.say(preview[start:start + 1800])
+                self.say(preview[start:start + 1800],new=True)
             self.say('Сохранить предложение?',
-                [[('Сохранить рубрику', 'ai_apply:' + nonce), ('Отклонить', 'ai_reject')]])
+                [[('Сохранить рубрику', 'ai_apply:' + nonce), ('Отклонить', 'ai_reject')]],new=True)
 
 
     def handle(self, update):
@@ -352,23 +459,26 @@ class Controller:
         if actor.get('id') != self.admin or message.get('chat', {}).get('id') != self.admin or message.get('chat', {}).get('type') != 'private':
             return
         if callback:
+            self.remember_panel(message)
             self.api('answerCallbackQuery', callback_query_id=callback['id'])
         try:
-            self.process(message, callback.get('data') if callback else None)
+            with self.store.actor_scope(self.admin):
+                self.process(message, callback.get('data') if callback else None)
         except (ValueError, KeyError, StopIteration):
             self.say('Действие не выполнено. Проверьте данные, наличие рубрики и права публикации. /cancel — отмена.')
 
     def process(self, message, action):
         text = message.get('text', '').strip()
-        if text == '/cancel':
+        if action is None and text == '/cancel':
             self.ai_cancelled = True
             self.store.put('ai_mode', False)
             self.store.put('ai_draft', None)
         commands = {'/start': 'menu', '/help': 'menu', '/topics': 'topics', '/add': 'add',
-                    '/recipients': 'targets', '/recipient': 'target', '/schedule': 'schedule', '/now': 'now', '/limit': 'limit', '/ai': 'ai', '/tg': 'tg_menu', '/tgadd': 'tg_add', '/search': 'web_search', '/fed': 'fed_menu', '/fedadd': 'fed_add', '/fednow': 'fed_now', '/cancel': 'menu'}
+                    '/recipients': 'targets', '/recipient': 'target', '/schedule': 'schedule', '/now': 'now', '/limit': 'limit', '/ai': 'ai', '/status':'status', '/history':'history', '/tg': 'tg_menu', '/tgadd': 'tg_add', '/search': 'web_search', '/fed': 'fed_menu', '/fedadd': 'fed_add', '/fednow': 'fed_now', '/cancel': 'menu'}
         fed_argument = None
         search_argument = None
-        if text.startswith('/'):
+        if action is None and text.startswith('/'):
+            self.store.put('panel_message_id',None)
             pieces = text.split(maxsplit=1)
             command = pieces[0].split('@')[0]
             action = commands.get(command, 'menu')
@@ -379,7 +489,7 @@ class Controller:
         config = self.store.config()
         categories, targets = config['categories'], config['targets']
         session = self.store.get('session')
-        if action and (session or {}).get('step') in ('bulk_assign','target_delete') and not action.startswith(('targets_all_apply:','deltarget_confirm:')):
+        if action and (session or {}).get('step') in ('bulk_assign','target_delete','audit_undo') and not action.startswith(('targets_all_apply:','deltarget_confirm:','audit_apply:')):
             self.store.put('session',None)
             session=None
         if search_argument is not None:
@@ -396,6 +506,10 @@ class Controller:
         if action:
             if action in ('menu', 'topics', 'targets', 'add', 'target', 'schedule', 'schedule_edit', 'now', 'limit', 'ai', 'fed_menu', 'fed_add', 'fed_now'):
                 self.store.put('session', None)
+            if action=='status':
+                return self.say(operations.status_text(self.store),[[('🔄 Обновить','status')],[('🏠 Главное меню','menu')]])
+            if action.startswith(('history','audit_','backup')):
+                return self.operations_ui(action)
             if action == 'menu':
                 self.store.put('ai_mode', False)
                 return self.menu()
@@ -410,12 +524,13 @@ class Controller:
                 self.store.put('session', {'step': 'fed_inn'})
                 return self.say('Введите 10-значный ИНН юридического лица, например 7831000108. Сейчас поддерживаются компании, не физические лица. /cancel — отмена.')
             if action == 'fed_list':
-                watches = self.store.get('fed_watch') or {}
-                self.say('На мониторинге компаний: ' + str(len(watches)))
-                for inn, watch in watches.items():
-                    self.say(watch['name'] + '\nИНН ' + inn + '\nПолучателей: ' + str(len(watch['targets'])),
-                        [[('Последнее сообщение ЕФРСБ', 'fed_latest:' + inn)], [('Получатели', 'fed_targets:' + inn), ('Снять с мониторинга', 'fed_delete:' + inn)]])
-                return
+                watches=self.store.get('fed_watch') or {}
+                rows=[[(watch['name'],'fed_card:'+inn)] for inn,watch in watches.items()]
+                return self.say('Компании ЕФРСБ: '+str(len(watches)),rows+[[('Добавить компанию','fed_add')],[('← ЕФРСБ','fed_menu')]])
+            if action.startswith('fed_card:'):
+                inn=action.split(':')[1];watch=(self.store.get('fed_watch') or {})[inn]
+                return self.say(watch['name']+'\nИНН '+inn+'\nПолучателей: '+str(len(watch['targets'])),
+                    [[('Последнее сообщение ЕФРСБ','fed_latest:'+inn)],[('Получатели','fed_targets:'+inn),('Удалить','fed_delete:'+inn)],[('← Компании','fed_list')]])
             if action.startswith('fed_latest:'):
                 inn=action.split(':',1)[1]
                 if inn not in (self.store.get('fed_watch') or {}):
@@ -469,11 +584,8 @@ class Controller:
                         watch['targets'].append(chat)
                     self.store.put('fed_watch', watches)
                     self.store.put('fed_last_poll', 0)
-                self.say('Получатели Федресурса: ' + watch['name'] + '. Пустой список отключает отправку. Новые чаты добавляются через общее меню «Получатели».')
-                for chat, title in choices.items():
-                    self.say(('✅ ' if chat in watch['targets'] else '⬜ ') + title,
-                        [[('Переключить', 'fed_toggle:' + parts[1] + ':' + chat)]])
-                return
+                rows=[[(('✅ ' if chat in watch['targets'] else '⬜ ')+title,'fed_toggle:'+parts[1]+':'+chat)] for chat,title in choices.items()]
+                return self.say('Получатели ЕФРСБ: '+watch['name']+'\nПустой список отключает отправку.',rows+[[('Добавить получателя','target')],[('← Компания','fed_card:'+parts[1])]])
             if action == 'web_search':
                 self.store.put('session',{'step':'web_query'})
                 return self.say('Что найти в интернете? Поиск оплачивается отдельно в OpenRouter; общий лимит — 5 в день. Например: последние сообщения о Таврическом банке с первоисточниками. /cancel — отмена.')
@@ -631,13 +743,18 @@ class Controller:
             else:
                 key = parts[1]
                 settings = categories[key]
+                if verb=='filter_mode':
+                    settings['match_mode']='all' if settings.get('match_mode','any')=='any' else 'any'
+                    self.store.put('config',config)
+                    return self.process(message,'topic:'+key)
                 if verb == 'topic':
                     rows = [[('Название', 'edit:' + key + ':title'), ('Запросы', 'edit:' + key + ':queries')],
                             [('Ключевые слова', 'edit:' + key + ':keywords'), ('Получатели', 'assign:' + key)],
-                            [('Удалить рубрику', 'delete:' + key)]]
-                    return self.say('📚 '+settings.get('title',key)+'\n\nПоисковые запросы (Google News):\n'+', '.join(settings['queries'])[:650]+'\n\nКлючевые слова (RSS и Telegram):\n'+', '.join(settings['keywords'])[:650],rows+[[('← Все рубрики','topics')]])
+                            [('Режим: '+('все слова' if settings.get('match_mode')=='all' else 'любое слово'),'filter_mode:'+key)],
+                            [('Слова-исключения','edit:'+key+':excluded_keywords')],[('Удалить рубрику', 'delete:' + key)]]
+                    return self.say('📚 '+settings.get('title',key)+'\n\nПоисковые запросы (Google News):\n'+', '.join(settings['queries'])[:650]+'\n\nКлючевые слова (RSS и Telegram):\n'+', '.join(settings['keywords'])[:650]+'\n\nИсключения: '+(', '.join(settings.get('excluded_keywords',[]))[:400] or 'нет'),rows+[[('← Все рубрики','topics')]])
                 if verb == 'edit':
-                    if parts[2] not in ('title', 'queries', 'keywords'):
+                    if parts[2] not in ('title', 'queries', 'keywords','excluded_keywords'):
                         raise ValueError()
                     self.store.put('session', {'step': parts[2], 'id': key, 'draft': dict(settings), 'edit': True})
                     return self.say(field_prompt(parts[2]))
@@ -730,13 +847,15 @@ class Controller:
             self.store.put('session', None)
             self.say('Получатель добавлен. Выберите его подписки ниже.',markup={'remove_keyboard':True})
             return self.show_target(target['chat_id'])
+        if step=='excluded_keywords' and not text:
+            return self.say(field_prompt(step))
         if step == 'title':
             if not text or len(text) > 100:
                 raise ValueError()
             value = text
         else:
-            value = [v.strip() for v in re.split(r'[,;\n]', text) if v.strip()]
-            if not value or len(value) > 20 or any(len(v) > 200 for v in value):
+            value = [] if step=='excluded_keywords' and text.casefold() in ('нет','-') else [v.strip() for v in re.split(r'[,;\n]', text) if v.strip()]
+            if (not value and step!='excluded_keywords') or len(value) > 20 or any(len(v) > 200 for v in value):
                 raise ValueError()
         session['draft'][step] = value
         if session.get('edit') or step == 'keywords':
@@ -797,7 +916,7 @@ def main():
         raise SystemExit('Remove the existing Telegram webhook before enabling polling')
     ai_worker = ThreadPoolExecutor(max_workers=1)
     api('setMyCommands', commands=[{'command': c, 'description': d} for c, d in (
-        ('start', 'Панель управления'), ('admins', 'Доступ к боту — владелец'), ('add', 'Добавить рубрику'), ('topics', 'Рубрики и назначения'),
+        ('start', 'Панель управления'), ('status','Состояние и лимиты'), ('history','История и резервные копии'), ('admins', 'Доступ к боту — владелец'), ('add', 'Добавить рубрику'), ('topics', 'Рубрики и назначения'),
         ('recipients', 'Получатели'), ('recipient', 'Добавить получателя'), ('schedule', 'Расписание'), ('now', 'Срез новостей сейчас'), ('limit', 'Количество новостей'), ('ai', 'ИИ-помощник'), ('tg', 'Мониторинг Telegram-каналов'), ('tgadd', 'Добавить Telegram-канал'), ('search', 'Поиск в интернете — ИИ'), ('fed', 'Мониторинг Федресурса'), ('fedadd', 'Добавить компанию по ИНН'), ('fednow', 'Сообщения Федресурса сегодня'), ('cancel', 'Отмена'))])
     worker = ThreadPoolExecutor(max_workers=1)
     from access import AccessManager, delivery_target
@@ -807,6 +926,7 @@ def main():
     manager = AccessManager(store,api,int(raw),ai_worker,fed_worker)
     while True:
         try:
+            operations.maintenance(store)
             runner.tick(datetime.now(timezone.utc))
             manager.tick(datetime.now(timezone.utc))
             updates = api('getUpdates', offset=store.get('offset') or 0, timeout=20,

@@ -30,13 +30,15 @@ def channel_name(value):
     return value.lower()
 
 
-def post_parts(entity,message):
+def post_parts(entity,message,rubrics=()):
     username=channel_name(entity.username)
     if not isinstance(message.id,int) or message.id<=0:
         raise ValueError('Неверный номер поста.')
     url='https://t.me/'+username+'/'+str(message.id)
     stamp=message.date.astimezone(MSK).strftime('%d.%m.%Y %H:%M МСК')
     header='📣 <b>'+html.escape(entity.title[:200])+'</b>\n'+stamp+'\n'
+    if rubrics:
+        header+='Рубрики: <b>'+html.escape(', '.join(rubrics)[:250])+'</b>\n'
     footer='\n<a href="'+url+'">Открыть пост</a>'
     text=message.raw_text or 'Публикация с медиа — откройте оригинал.'
     parts=[];start=0
@@ -83,7 +85,24 @@ class ReaderState:
         with self.db:self.db.execute('INSERT OR IGNORE INTO tg_sent VALUES(?,?,?,?)',(entity,message,str(chat),part))
 
 
-async def poll_channel(state,client,watch,api,validate,preview=None):
+def post_routes(watch,text,config):
+    """One set of topic keywords and subscriptions for both RSS and Telegram."""
+    categories=config.get('categories',{})
+    selected=list(categories) if watch.get('all_categories') else watch.get('categories',[])
+    folded=text.casefold()
+    matched=[key for key,topic in categories.items() if key in selected and
+        any(word.casefold() in folded for word in topic.get('keywords',[]))]
+    routes={}
+    for target in config.get('targets',[]):
+        subscribed=list(categories) if target.get('all_categories') else target.get('categories',[])
+        titles=[categories[key].get('title',key) for key in matched if key in subscribed]
+        if titles:
+            titles_for_chat=routes.setdefault(str(target['chat_id']),[])
+            titles_for_chat.extend(title for title in titles if title not in titles_for_chat)
+    return list(routes.items())
+
+
+async def poll_channel(state,client,watch,api,validate,preview=None,config=None):
     name=channel_name(watch['username'])
     entity=await client.get_entity(name)
     if not getattr(entity,'broadcast',False) or getattr(entity,'megagroup',False) or channel_name(entity.username)!=name:
@@ -107,55 +126,68 @@ async def poll_channel(state,client,watch,api,validate,preview=None):
     for message in sorted(messages,key=lambda m:m.id):
         if preview is None and message.id<=cursor:continue
         text=message.raw_text or ''
-        matches=not watch['keywords'] or any(word.casefold() in text.casefold() for word in watch['keywords'])
-        if (preview is not None or matches) and not getattr(message,'action',None):
-            for chat in ([preview] if preview is not None else watch['targets']):
+        routes=[(preview,[])] if preview is not None else post_routes(watch,text,config or {})
+        if not getattr(message,'action',None):
+            for chat,rubrics in routes:
                 known=set() if preview is not None else state.known(entity.id,message.id,chat)
                 if -1 in known:continue
                 validate(chat)
-                for index,part in enumerate(post_parts(entity,message)):
+                for index,part in enumerate(post_parts(entity,message,rubrics)):
                     if index in known:continue
                     api('sendMessage',chat_id=chat,text=part,parse_mode='HTML',disable_web_page_preview=True)
                     if preview is None:state.sent(entity.id,message.id,chat,index)
                 if preview is None:state.sent(entity.id,message.id,chat,-1)
         if preview is None:state.advance(cursor_key,entity.id,message.id)
-    state.status(name,entity.title,'Проверка выполнена; повторы не отправляются.')
+    if preview is None:
+        categories=(config or {}).get('categories',{})
+        selected=list(categories) if watch.get('all_categories') else [key for key in watch.get('categories',[]) if key in categories]
+        state.status(name,entity.title,'Проверка выполнена.' if selected else 'Выберите рубрики канала — автоматическая отправка приостановлена.')
 
 
 def ui(controller,message,action,text):
     store=controller.store
+    config=store.config()
+    categories=config['categories']
     watches=store.get('tg_watch') or {}
     session=store.get('session') or {}
     if action=='tg_menu':
         store.put('session',None)
-        return controller.say('Мониторинг публичных Telegram-каналов. Проверка каждые 5 минут; только новые посты после первого подключения. До 20 каналов. Последний пост — только по кнопке.',
-            [[('Добавить канал','tg_add'),('Каналы','tg_list')],[('Меню','menu')]])
+        return controller.say('📣 Telegram-источники\n1. Добавьте канал.\n2. Выберите его рубрики.\n3. Подпишите людей в разделе «Получатели».\n\nКлючевые слова берутся из рубрик. Новые посты проверяются раз в 5 минут.',
+            [[('➕ Добавить канал','tg_add'),('📋 Мои каналы','tg_list')],[('📚 Рубрики','topics'),('👥 Получатели','targets')],[('🏠 Главное меню','menu')]])
     if action=='tg_add':
         store.put('session',{'step':'tg_channel'})
-        return controller.say('Введите @имя_канала или https://t.me/имя_канала. /cancel — отмена.')
+        return controller.say('Отправьте @имя_канала или https://t.me/имя_канала. Затем выберем рубрики. /cancel — отмена.')
     if action=='tg_list':
-        controller.say('Каналов: '+str(len(watches)))
-        with closing(ReaderState(store.path)) as state:
-            for name,watch in watches.items():
-                row=state.db.execute('SELECT title,status FROM tg_source_status WHERE username=?',(name,)).fetchone()
-                controller.say((row[0] if row else '@'+name)+'\n'+(row[1] if row else 'Ожидает подключения сборщика.')+
-                    '\nСлова: '+(', '.join(watch['keywords']) or 'все посты')+'\nПолучателей: '+str(len(watch['targets'])),
-                    [[('Последний пост','tg_latest:'+name)],[('Ключевые слова','tg_words:'+name),('Получатели','tg_targets:'+name)],[('Удалить','tg_delete:'+name)]])
-        return
+        rows=[[(('@'+name), 'tg_card:'+name)] for name in watches]
+        return controller.say('Ваши Telegram-источники: '+str(len(watches))+'\nНажмите на канал, чтобы выбрать рубрики или открыть последний пост.',
+            rows+[[('➕ Добавить канал','tg_add')],[('← Источники','tg_menu')]])
     if action and ':' in action:
         verb,raw=action.split(':',1)
         name=channel_name(raw.split(':',1)[0])
         if name not in watches:raise ValueError('Канал не найден.')
         watch=watches[name]
+        selected=list(categories) if watch.get('all_categories') else [key for key in watch.get('categories',[]) if key in categories]
+        if verb=='tg_card':
+            with closing(ReaderState(store.path)) as state:
+                row=state.db.execute('SELECT title,status FROM tg_source_status WHERE username=?',(name,)).fetchone()
+            titles=', '.join(categories[key].get('title',key) for key in selected)[:800]
+            recipients={target['chat_id'] for target in config['targets'] if set(selected) & set(categories if target.get('all_categories') else target.get('categories',[]))}
+            return controller.say('📣 '+(row[0] if row else '@'+name)+'\nhttps://t.me/'+name+
+                '\nРубрики: '+('все текущие и будущие' if watch.get('all_categories') else titles or 'не выбраны — рассылка приостановлена')+
+                '\nПолучателей по рубрикам: '+str(len(recipients))+
+                '\n'+(row[1] if row else 'Ожидает проверки сборщиком.')+
+                '\n\nКлючевые слова и получатели общие с новостными рубриками.',
+                [[('📚 Выбрать рубрики','tg_topics:'+name)],[('👁 Последний пост','tg_latest:'+name)],[('👥 Получатели рубрик','targets')],
+                 [('🗑 Удалить канал','tg_delete:'+name)],[('← Мои каналы','tg_list')]])
         if verb=='tg_delete':
-            return controller.say('Удалить @'+name+' из мониторинга?',[[('Да, удалить','tg_remove:'+name),('Отмена','tg_menu')]])
+            return controller.say('Удалить @'+name+' из мониторинга?',[[('Да, удалить','tg_remove:'+name),('Отмена','tg_card:'+name)]])
         if verb=='tg_remove':
             watches.pop(name);store.put('tg_watch',watches)
             with closing(ReaderState(store.path)) as state:
                 with state.db:
                     state.db.execute('DELETE FROM tg_cursors WHERE username=?',(name+(':'+watch['generation'] if watch.get('generation') else ''),))
                     state.db.execute('DELETE FROM tg_requests WHERE username=?',(name,))
-            return controller.say('Канал удалён.')
+            return controller.say('Канал удалён. Рубрики и получатели сохранены.',[[('← Мои каналы','tg_list')]])
         if verb=='tg_latest':
             with closing(ReaderState(store.path)) as state:
                 with state.db:
@@ -163,38 +195,36 @@ def ui(controller,message,action,text):
                     if state.db.execute('SELECT 1 FROM tg_requests WHERE actor=?',(controller.admin,)).fetchone():
                         return controller.say('Предыдущий запрос ещё ожидается.')
                     state.db.execute('INSERT INTO tg_requests VALUES(?,?,?)',(controller.admin,name,time.time()))
-            return controller.say('Последний пост запрошен только для вас. Сборщик должен быть запущен на сервере; история рассылки не изменится.')
-        if verb=='tg_words':
-            store.put('session',{'step':'tg_keywords','name':name})
-            return controller.say('Введите ключевые слова через запятую. Совпадение любого слова в тексте/подписи; «все» — без фильтра. /cancel — отмена.')
-        if verb in ('tg_targets','tg_toggle'):
-            choices={str(controller.admin):'Мой личный чат'}
-            choices.update({t['chat_id']:t.get('title',t['chat_id']) for t in store.config()['targets']})
-            if verb=='tg_toggle':
-                chat=raw.split(':',1)[1]
-                if chat not in choices:raise ValueError('Неизвестный получатель.')
-                if chat in watch['targets']:watch['targets'].remove(chat)
-                else:
-                    from control import validate_target
-                    validate_target(controller.api,chat,controller.admin)
-                    watch['targets'].append(chat)
+            return controller.say('Покажу последний пост только вам. Подписчикам он повторно не отправляется.',[[('← К каналу','tg_card:'+name)]])
+        if verb in ('tg_topics','tg_topic','tg_all','tg_none','tg_words','tg_targets','tg_toggle'):
+            # Old buttons lead to shared settings instead of editing obsolete filters.
+            if verb in ('tg_targets','tg_toggle'):
+                return controller.show_targets()
+            if verb=='tg_all':
+                watch['all_categories']=True;watch['categories']=list(categories)
+            elif verb=='tg_none':
+                watch['all_categories']=False;watch['categories']=[]
+            elif verb=='tg_topic':
+                key=raw.split(':',1)[1]
+                if key not in categories:raise ValueError('Рубрика удалена.')
+                watch['all_categories']=False
+                watch['categories']=[k for k in selected if k!=key] if key in selected else selected+[key]
+            if verb in ('tg_all','tg_none','tg_topic'):
                 store.put('tg_watch',watches)
-            controller.say('Получатели @'+name+'. Новых добавляйте через общее меню «Получатели».')
-            for chat,title in choices.items():
-                controller.say(('✅ ' if chat in watch['targets'] else '⬜ ')+title,[[('Переключить','tg_toggle:'+name+':'+chat)]])
-            return
+            selected=list(categories) if watch.get('all_categories') else watch.get('categories',[])
+            rows=[[(('✅ ' if key in selected else '⬜ ')+topic.get('title',key),'tg_topic:'+name+':'+key)] for key,topic in categories.items()]
+            return controller.say('📚 Рубрики канала @'+name+'\nВыберите, какие темы искать в постах. Слова настраиваются один раз в разделе «Рубрики». Без выбранных рубрик отправка выключена.',
+                [[('✅ Все рубрики','tg_all:'+name),('⬜ Снять все','tg_none:'+name)]]+rows+
+                [[('➕ Создать рубрику','add')],[('Готово → к каналу','tg_card:'+name)]])
     if session.get('step')=='tg_channel':
         name=channel_name(text)
         if len(watches)>=20 or name in watches:raise ValueError('Канал уже добавлен или достигнут лимит 20.')
-        watches[name]={'username':name,'generation':uuid.uuid4().hex,'keywords':[],'targets':[str(controller.admin)]}
+        watches[name]={'username':name,'generation':uuid.uuid4().hex,'categories':[],'all_categories':False}
         store.put('tg_watch',watches);store.put('session',None)
-        return controller.say('Канал @'+name+' добавлен. Сборщик проверит его доступность. По умолчанию новые посты отправляются в ваш личный чат.',[[('Настроить слова','tg_words:'+name),('Получатели','tg_targets:'+name)]])
+        return ui(controller,message,'tg_topics:'+name,'')
     if session.get('step')=='tg_keywords':
-        name=session['name']
-        words=[] if text.casefold()=='все' else list(dict.fromkeys(w.strip() for w in text.split(',') if w.strip()))
-        if name not in watches or len(words)>20 or any(len(w)>100 for w in words) or not text:raise ValueError('Неверные слова.')
-        watches[name]['keywords']=words;store.put('tg_watch',watches);store.put('session',None)
-        return controller.say('Ключевые слова сохранены.')
+        store.put('session',None)
+        return controller.say('Отдельные слова для каналов больше не нужны. Выберите рубрики: будут использоваться их ключевые слова.',[[('Выбрать рубрики','tg_topics:'+session['name'])]])
 
 
 async def run(login=False):
@@ -263,7 +293,7 @@ async def run(login=False):
                 if time.time()>=next_poll:
                     for name,watch in watches.items():
                         try:
-                            await poll_channel(state,client,watch,api,lambda chat:delivery_target(api,chat,owner,path))
+                            await poll_channel(state,client,watch,api,lambda chat:delivery_target(api,chat,owner,path),config=store.config())
                         except errors.FloodWaitError as exc:
                             next_poll=time.time()+max(300,exc.seconds)
                             state.pause(next_poll)

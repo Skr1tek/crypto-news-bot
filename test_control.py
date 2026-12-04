@@ -94,6 +94,8 @@ class RoutingTests(ControlTests):
                                       'chat_shared': {'request_id': 1, 'chat_id': -1001}}})
         self.assertEqual(len(self.store.config()['targets']), 1)
         self.callback('deltarget:-1001')
+        self.assertEqual(len(self.store.config()['targets']),1)
+        self.callback('deltarget_confirm:'+self.store.get('session')['nonce'])
         self.assertEqual(self.store.config()['targets'], [])
 
     def test_invalid_input_does_not_save_partial_topic(self):

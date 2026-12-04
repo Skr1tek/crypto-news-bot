@@ -1,6 +1,5 @@
 """Owner-issued administration rights, isolated conversations, shared configuration."""
 from contextlib import closing
-import copy
 import json
 import sqlite3
 import time
@@ -35,7 +34,7 @@ class ScopedStore:
         if key=='manual_request' and value:
             self.base.put('manual_actor',self.user)
     def config(self):
-        return copy.deepcopy(self.get('config'))
+        return self.base.config()
 
 
 def delivery_target(api,chat,owner,path):

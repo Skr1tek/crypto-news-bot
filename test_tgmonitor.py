@@ -10,7 +10,8 @@ class TelegramSourceTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup)
         self.state=ReaderState(Path(self.tmp.name)/'s.db');self.addCleanup(self.state.close)
-        self.watch={'username':'public_news','keywords':['банк'],'targets':['123']}
+        self.watch={'username':'public_news','categories':['a']}
+        self.config={'categories':{'a':{'title':'Банки','queries':['банк'],'keywords':['банк']}},'targets':[{'chat_id':'123','categories':['a']}]}
         self.entity=NS(id=100,username='public_news',title='Канал <новости>',broadcast=True,megagroup=False)
         self.client=NS(get_entity=AsyncMock(return_value=self.entity),get_messages=AsyncMock())
         self.post=NS(id=12,raw_text='Банк <сообщение>',date=datetime(2026,11,17,tzinfo=timezone.utc))
@@ -22,44 +23,46 @@ class TelegramSourceTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):channel_name(bad)
     async def test_first_poll_only_sets_baseline(self):
         self.client.get_messages.return_value=[self.post]
-        await poll_channel(self.state,self.client,self.watch,self.api,self.validate)
+        await poll_channel(self.state,self.client,self.watch,self.api,self.validate,config=self.config)
         self.api.assert_not_called();self.assertEqual(self.state.cursor('public_news'),12)
     async def test_new_posts_deduplicate_and_retry_failed_delivery(self):
         self.state.advance('public_news',100,10)
         self.client.get_messages.return_value=[self.post]
         self.api.side_effect=ValueError('delivery failed')
-        with self.assertRaises(ValueError):await poll_channel(self.state,self.client,self.watch,self.api,self.validate)
+        with self.assertRaises(ValueError):await poll_channel(self.state,self.client,self.watch,self.api,self.validate,config=self.config)
         self.assertEqual(self.state.cursor('public_news'),10)
         self.api.side_effect=None
-        await poll_channel(self.state,self.client,self.watch,self.api,self.validate)
+        await poll_channel(self.state,self.client,self.watch,self.api,self.validate,config=self.config)
         self.assertEqual(self.state.cursor('public_news'),12)
         self.client.get_messages.return_value=[]
         calls=self.api.call_count
-        await poll_channel(self.state,self.client,self.watch,self.api,self.validate)
+        await poll_channel(self.state,self.client,self.watch,self.api,self.validate,config=self.config)
         self.assertEqual(self.api.call_count,calls)
     async def test_latest_is_explicit_and_ignores_keyword_filter(self):
         self.client.get_messages.return_value=[self.post]
-        await poll_channel(self.state,self.client,dict(self.watch,keywords=['нетсовпадений']),self.api,self.validate,preview=456)
+        await poll_channel(self.state,self.client,dict(self.watch,keywords=['нетсовпадений']),self.api,self.validate,preview=456,config=self.config)
         self.assertEqual(self.api.call_args.kwargs['chat_id'],456)
         self.assertIsNone(self.state.cursor('public_news'))
     async def test_nonmatching_post_is_skipped_but_cursor_advances(self):
+        self.config['categories']['a']['keywords']=['другое']
         self.state.advance('public_news',100,10)
         self.client.get_messages.return_value=[self.post]
-        await poll_channel(self.state,self.client,dict(self.watch,keywords=['другое']),self.api,self.validate)
+        await poll_channel(self.state,self.client,self.watch,self.api,self.validate,config=self.config)
         self.api.assert_not_called()
         self.assertEqual(self.state.cursor('public_news'),12)
     async def test_confirmation_history_is_per_recipient(self):
+        self.config['targets'].append({'chat_id':'456','categories':['a']})
         self.state.advance('public_news',100,10)
         self.client.get_messages.return_value=[self.post]
         self.state.sent(100,12,'123',-1)
-        await poll_channel(self.state,self.client,dict(self.watch,targets=['123','456']),self.api,self.validate)
+        await poll_channel(self.state,self.client,self.watch,self.api,self.validate,config=self.config)
         self.assertTrue(all(call.kwargs['chat_id']=='456' for call in self.api.call_args_list))
     async def test_private_or_reassigned_channel_rejected(self):
         self.entity.broadcast=False
-        with self.assertRaises(ValueError):await poll_channel(self.state,self.client,self.watch,self.api,self.validate)
+        with self.assertRaises(ValueError):await poll_channel(self.state,self.client,self.watch,self.api,self.validate,config=self.config)
         self.entity.broadcast=True
         self.state.advance('public_news',999,10)
-        with self.assertRaises(ValueError):await poll_channel(self.state,self.client,self.watch,self.api,self.validate)
+        with self.assertRaises(ValueError):await poll_channel(self.state,self.client,self.watch,self.api,self.validate,config=self.config)
     def test_active_links_escaping_and_size(self):
         parts=post_parts(self.entity,NS(id=12,raw_text='😀<банк>'*1500,date=self.post.date))
         self.assertTrue(all('https://t.me/public_news/12' in part for part in parts))
@@ -88,7 +91,9 @@ class TelegramSourceTests(unittest.IsolatedAsyncioTestCase):
             message(999,'/tgadd');message(999,'@public_news')
             self.assertIsNone(store.get('tg_watch'))
             message(123,'/tgadd');message(123,'https://t.me/public_news')
-            self.assertEqual(store.get('tg_watch')['public_news']['targets'],['123'])
+            self.assertEqual(store.get('tg_watch')['public_news']['categories'],[])
+            self.assertNotIn('keywords',store.get('tg_watch')['public_news'])
+            self.assertNotIn('targets',store.get('tg_watch')['public_news'])
             c.handle({'callback_query':{'id':'q','from':{'id':123},'data':'tg_latest:public_news','message':{'chat':{'id':123,'type':'private'}}}})
             row=self.state.db.execute('SELECT actor,username FROM tg_requests').fetchone()
             self.assertEqual(row,(123,'public_news'))

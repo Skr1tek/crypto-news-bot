@@ -35,7 +35,11 @@ class Store:
             self.db.execute('INSERT OR REPLACE INTO control VALUES (?, ?)', (key, json.dumps(value)))
 
     def config(self):
-        return copy.deepcopy(self.get('config'))
+        config=copy.deepcopy(self.get('config'))
+        for target in config['targets']:
+            if target.get('all_categories'):
+                target['categories']=list(config['categories'])
+        return config
 
 
 class TelegramError(ValueError):
@@ -221,11 +225,59 @@ class Controller:
                  reply_markup=markup or buttons(rows or [[('Меню', 'menu')]]))
 
     def menu(self):
-        self.say('Панель управления новостями', [[('➕ Добавить тему', 'add'), ('📋 Рубрики', 'topics')],
-                 [('👥 Получатели', 'targets'), ('➕ Получатель', 'target')], [('🕗 Расписание', 'schedule'), ('📰 Срез новостей сейчас', 'now')],
-                 [('🔢 Количество новостей', 'limit'), ('🤖 ИИ-помощник', 'ai')],
-                 [('🏢 Мониторинг Федресурса', 'fed_menu')], [('📣 Мониторинг Telegram','tg_menu')]] +
+        config=self.store.config()
+        self.say('🏠 Управление рассылкой\nРубрики: '+str(len(config['categories']))+' · Получатели: '+str(len(config['targets']))+
+                 '\n\n1. Рубрики — темы и ключевые слова.\n2. Источники Telegram — каналы для этих рубрик.\n3. Получатели — кому какие рубрики отправлять.',
+                 [[('📚 Рубрики', 'topics'), ('👥 Получатели', 'targets')],
+                 [('📣 Источники Telegram','tg_menu'), ('🏢 ЕФРСБ','fed_menu')],
+                 [('🕗 Расписание', 'schedule'), ('📰 Отправить новости сейчас', 'now')],
+                 [('🔢 Лимит новостей', 'limit'), ('🤖 ИИ-помощник', 'ai')]] +
                  ([[('🔐 Доступ к боту', 'access_menu')]] if getattr(self,'owner',self.admin)==self.admin else []))
+
+    def show_targets(self,page=0):
+        targets=self.store.config()['targets']
+        page=max(0,min(page,max(0,(len(targets)-1)//8)))
+        rows=[[('➕ Добавить получателя','target')],[('✅ Всем — все рубрики','targets_all')]]
+        for target in targets[page*8:page*8+8]:
+            label=target.get('title',target['chat_id'])+' · '+('все рубрики' if target.get('all_categories') else str(len(target['categories']))+' рубр.')
+            rows.append([(label,'recipient_card:'+target['chat_id'])])
+        nav=[]
+        if page:nav.append(('← Назад','targets_page:'+str(page-1)))
+        if (page+1)*8<len(targets):nav.append(('Далее →','targets_page:'+str(page+1)))
+        if nav:rows.append(nav)
+        return self.say('👥 Получатели рассылки: '+str(len(targets))+
+            '\nЗдесь выбирают подписки на рубрики сразу для RSS и Telegram-каналов. ЕФРСБ настраивается отдельно.\nНажмите на имя: подписки или удаление.',rows+[[('🏠 Главное меню','menu')]])
+
+    def show_target(self,chat):
+        config=self.store.config()
+        target=next(t for t in config['targets'] if t['chat_id']==chat)
+        titles=', '.join(config['categories'][key].get('title',key) for key in target['categories'] if key in config['categories'])[:1200]
+        return self.say('👤 '+target.get('title',chat)+'\nПодписки: '+('все текущие и будущие рубрики' if target.get('all_categories') else titles or 'нет подписок')+
+            '\n\nУдаление из получателей отключает рассылки, но не отзывает доступ администратора.',
+            [[('📚 Выбрать рубрики','recipient_topics:'+chat)],
+             [('✅ Все рубрики','recipient_all:'+chat),('⬜ Снять все','recipient_none:'+chat)],
+             [('🗑 Удалить из рассылок','deltarget:'+chat)],[('← Получатели','targets')]])
+
+    def show_target_topics(self,chat):
+        config=self.store.config();target=next(t for t in config['targets'] if t['chat_id']==chat)
+        rows=[[('✅ Все рубрики','recipient_all:'+chat),('⬜ Снять все','recipient_none:'+chat)]]
+        for key,topic in config['categories'].items():
+            rows.append([(('✅ ' if key in target['categories'] else '⬜ ')+topic.get('title',key),'toggle:'+key+':'+chat+':recipient')])
+        return self.say('📚 Подписки: '+target.get('title',chat)+'\nНажимайте рубрики для включения или отключения.',rows+[[('Готово → к получателю','recipient_card:'+chat)]])
+
+    def show_assign(self,key,page=0):
+        config=self.store.config();targets=config['targets']
+        page=max(0,min(page,max(0,(len(targets)-1)//8)))
+        rows=[[('✅ Выбрать всех','topic_all:'+key),('⬜ Снять всех','topic_none:'+key)]]
+        for target in targets[page*8:page*8+8]:
+            rows.append([(('✅ ' if key in target['categories'] else '⬜ ')+target.get('title',target['chat_id']),
+                'toggle:'+key+':'+target['chat_id']+':'+str(page))])
+        nav=[]
+        if page:nav.append(('← Назад','assign:'+key+':'+str(page-1)))
+        if (page+1)*8<len(targets):nav.append(('Далее →','assign:'+key+':'+str(page+1)))
+        if nav:rows.append(nav)
+        return self.say('👥 Получатели рубрики «'+config['categories'][key].get('title',key)+'»\nНажмите имя, чтобы переключить подписку.',
+            rows+[[('➕ Добавить получателя','target')],[('Готово → к рубрике','topic:'+key)]])
 
     def start_ai(self, text, web=False):
         if not os.environ.get('OPENROUTER_API_KEY') or not os.environ.get('OPENROUTER_MODEL') or self.ai_worker is None:
@@ -327,6 +379,9 @@ class Controller:
         config = self.store.config()
         categories, targets = config['categories'], config['targets']
         session = self.store.get('session')
+        if action and (session or {}).get('step') in ('bulk_assign','target_delete') and not action.startswith(('targets_all_apply:','deltarget_confirm:')):
+            self.store.put('session',None)
+            session=None
         if search_argument is not None:
             self.store.put('session',None)
             return self.start_ai(search_argument,web=True)
@@ -486,16 +541,63 @@ class Controller:
                 self.store.put('session', {'step': 'title', 'id': uuid.uuid4().hex[:12], 'draft': {}})
                 return self.say('Введите название новой рубрики (до 100 символов). /cancel — отмена.')
             if action == 'topics':
-                self.say('Рубрики: ' + str(len(categories)))
-                for key, settings in categories.items():
-                    self.say(settings.get('title', key), [[('Открыть', 'topic:' + key)]])
-                return
-            if action == 'targets':
-                self.say('Получатели: ' + str(len(targets)))
+                rows=[[(topic.get('title',key),'topic:'+key)] for key,topic in categories.items()]
+                return self.say('📚 Рубрики: '+str(len(categories))+'\nКлючевые слова задаются здесь один раз для RSS и Telegram. Поисковые запросы используются только для поиска Google News.',
+                    [[('➕ Добавить рубрику','add')]]+rows+[[('🏠 Главное меню','menu')]])
+            if action == 'targets' or action.startswith('targets_page:'):
+                return self.show_targets(int(action.split(':')[1]) if ':' in action else 0)
+            if action=='targets_all':
+                if not targets or not categories:
+                    return self.say('Сначала добавьте хотя бы одного получателя и одну рубрику.',[[('Добавить получателя','target'),('Добавить рубрику','add')]])
+                nonce=uuid.uuid4().hex[:12]
+                self.store.put('session',{'step':'bulk_assign','nonce':nonce,'created':time.time(),
+                    'chats':[t['chat_id'] for t in targets],'categories':list(categories)})
+                return self.say('Подписать всех получателей ('+str(len(targets))+') на все рубрики ('+str(len(categories))+')?\nНовые рубрики тоже будут включаться для них автоматически. ЕФРСБ не изменится.',
+                    [[('Да, подписать всех','targets_all_apply:'+nonce),('Отмена','targets')]])
+            if action.startswith('targets_all_apply:'):
+                pending=self.store.get('session') or {}
+                if pending.get('step')!='bulk_assign' or pending.get('nonce')!=action.split(':')[1] or time.time()-pending.get('created',0)>600:
+                    return self.say('Подтверждение устарело. Откройте «Получатели» заново.')
+                if pending['chats']!=[t['chat_id'] for t in targets] or pending['categories']!=list(categories):
+                    return self.say('Список получателей или рубрик изменился. Подтвердите действие заново.',[[('← Получатели','targets')]])
+                try:
+                    for target in targets:validate_target(self.api,target['chat_id'],self.admin)
+                except ValueError:
+                    return self.say('Не удалось подтвердить доступ ко всем получателям. Назначения не изменены. Проверьте /start у людей и права бота в группах/каналах.',[[('← Получатели','targets')]])
                 for target in targets:
-                    self.say(target.get('title', target['chat_id']) + ' (' + target['chat_id'] + ')',
-                             [[('Удалить', 'deltarget:' + target['chat_id'])]])
-                return
+                    target['all_categories']=True;target['categories']=list(categories)
+                self.store.put('config',config);self.store.put('session',None)
+                self.say('✅ Все получатели подписаны на все текущие и будущие рубрики.')
+                return self.show_targets()
+            if action.startswith(('recipient_card:','recipient_topics:','recipient_all:','recipient_none:')):
+                verb,chat=action.split(':',1)
+                target=next(t for t in targets if t['chat_id']==chat)
+                if verb=='recipient_card':return self.show_target(chat)
+                if verb=='recipient_topics':return self.show_target_topics(chat)
+                if verb=='recipient_all':validate_target(self.api,chat,self.admin)
+                target['all_categories']=verb=='recipient_all'
+                target['categories']=list(categories) if verb=='recipient_all' else []
+                self.store.put('config',config)
+                return self.show_target(chat)
+            if action.startswith(('topic_all:','topic_none:')):
+                verb,key=action.split(':',1)
+                if key not in categories:raise ValueError()
+                if verb=='topic_all':
+                    for target in targets:validate_target(self.api,target['chat_id'],self.admin)
+                for target in targets:
+                    if verb=='topic_all' and key not in target['categories']:target['categories'].append(key)
+                    elif verb=='topic_none':
+                        target['all_categories']=False
+                        target['categories']=[k for k in target['categories'] if k!=key]
+                self.store.put('config',config)
+                return self.show_assign(key)
+            if action.startswith('deltarget:'):
+                chat=action.split(':',1)[1]
+                target=next(t for t in targets if t['chat_id']==chat)
+                nonce=uuid.uuid4().hex[:12]
+                self.store.put('session',{'step':'target_delete','chat':chat,'nonce':nonce,'created':time.time()})
+                return self.say('Удалить '+target.get('title',chat)+' из всех рассылок: новостных рубрик, Telegram и ЕФРСБ? Права администратора сохранятся.',
+                    [[('Да, удалить из рассылок','deltarget_confirm:'+nonce),('Отмена','recipient_card:'+chat)]])
             if action == 'target':
                 self.store.put('session', {'step': 'target'})
                 rows = [[{'text': 'Мой личный чат'}], [{'text': 'Выбрать пользователя по имени', 'request_users': {'request_id': 3, 'user_is_bot': False, 'max_quantity': 1, 'request_name': True, 'request_username': True}}], [{'text': 'Выбрать канал', 'request_chat': {
@@ -508,17 +610,24 @@ class Controller:
                                 markup={'keyboard': rows, 'resize_keyboard': True, 'one_time_keyboard': True})
             parts = action.split(':')
             verb = parts[0]
-            if verb == 'deltarget':
-                found = next(t for t in targets if t['chat_id'] == parts[1])
+            if verb == 'deltarget_confirm':
+                pending=self.store.get('session') or {}
+                if pending.get('step')!='target_delete' or pending.get('nonce')!=parts[1] or time.time()-pending.get('created',0)>600:
+                    return self.say('Подтверждение удаления устарело.')
+                chat=pending['chat']
+                found = next(t for t in targets if t['chat_id'] == chat)
                 targets.remove(found)
                 tg_watches=self.store.get('tg_watch') or {}
                 for watch in tg_watches.values():
-                    watch['targets']=[chat for chat in watch['targets'] if chat!=parts[1]]
+                    watch['targets']=[item for item in watch.get('targets',[]) if item!=chat]
                 self.store.put('tg_watch',tg_watches)
                 watches = self.store.get('fed_watch') or {}
                 for watch in watches.values():
-                    watch['targets'] = [chat for chat in watch['targets'] if chat != parts[1]]
+                    watch['targets'] = [item for item in watch['targets'] if item != chat]
                 self.store.put('fed_watch', watches)
+                self.store.put('config',config);self.store.put('session',None)
+                self.say('Получатель удалён из всех рассылок. Доступ администратора не изменён.')
+                return self.show_targets()
             else:
                 key = parts[1]
                 settings = categories[key]
@@ -526,7 +635,7 @@ class Controller:
                     rows = [[('Название', 'edit:' + key + ':title'), ('Запросы', 'edit:' + key + ':queries')],
                             [('Ключевые слова', 'edit:' + key + ':keywords'), ('Получатели', 'assign:' + key)],
                             [('Удалить рубрику', 'delete:' + key)]]
-                    return self.say(settings.get('title', key) + '\nЗапросы: ' + ', '.join(settings['queries']) + '\nСлова: ' + ', '.join(settings['keywords']), rows)
+                    return self.say('📚 '+settings.get('title',key)+'\n\nПоисковые запросы (Google News):\n'+', '.join(settings['queries'])[:650]+'\n\nКлючевые слова (RSS и Telegram):\n'+', '.join(settings['keywords'])[:650],rows+[[('← Все рубрики','topics')]])
                 if verb == 'edit':
                     if parts[2] not in ('title', 'queries', 'keywords'):
                         raise ValueError()
@@ -536,22 +645,25 @@ class Controller:
                     return self.say('Удалить рубрику ' + settings.get('title', key) + '?', [[('Да, удалить', 'confirm:' + key)]])
                 if verb == 'confirm':
                     del categories[key]
+                    tg_watches=self.store.get('tg_watch') or {}
+                    for watch in tg_watches.values():
+                        if 'categories' in watch:watch['categories']=[k for k in watch['categories'] if k!=key]
+                    self.store.put('tg_watch',tg_watches)
                     for target in targets:
                         target['categories'] = [c for c in target['categories'] if c != key]
                 elif verb in ('assign', 'toggle'):
                     if verb == 'toggle':
                         target = next(t for t in targets if t['chat_id'] == parts[2])
+                        target['all_categories']=False
                         if key in target['categories']:
                             target['categories'].remove(key)
                         else:
                             validate_target(self.api, target['chat_id'], self.admin)
                             target['categories'].append(key)
                         self.store.put('config', config)
-                    self.say('Получатели рубрики ' + settings.get('title', key))
-                    for t in targets:
-                        self.say(('✅ ' if key in t['categories'] else '⬜ ') + t.get('title', t['chat_id']),
-                                 [[('Переключить', 'toggle:' + key + ':' + t['chat_id'])]])
-                    return
+                        if len(parts)>3 and parts[3]=='recipient':return self.show_target_topics(target['chat_id'])
+                    page=int(parts[3]) if verb=='toggle' and len(parts)>3 else int(parts[2]) if verb=='assign' and len(parts)>2 else 0
+                    return self.show_assign(key,page)
                 else:
                     raise ValueError()
             self.store.put('config', config)
@@ -571,7 +683,7 @@ class Controller:
                 return self.say('Компания уже на мониторинге или достигнут лимит 20 компаний.')
             self.store.put('fed_resolve', text)
             self.store.put('session', None)
-            return self.say('Проверяю компанию на бесплатном сайте Федресурса. После поиска потребуется подтверждение.')
+            return self.say('Проверяю компанию в подключённом источнике ЕФРСБ. После поиска потребуется подтверждение.')
         if step == 'limit':
             if not re.fullmatch(r'[0-9]{1,2}', text) or not 1 <= int(text) <= 50:
                 return self.say('Введите целое число от 1 до 50. /cancel — отмена.')
@@ -616,8 +728,8 @@ class Controller:
             targets.append(target)
             self.store.put('config', config)
             self.store.put('session', None)
-            self.say('Получатель добавлен. Назначьте ему рубрики через «Рубрики → Получатели».', markup={'remove_keyboard': True})
-            return self.menu()
+            self.say('Получатель добавлен. Выберите его подписки ниже.',markup={'remove_keyboard':True})
+            return self.show_target(target['chat_id'])
         if step == 'title':
             if not text or len(text) > 100:
                 raise ValueError()
